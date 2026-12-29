@@ -1,13 +1,24 @@
+
+# -*- coding: utf-8 -*-
 """
-牛股雷达 - Supabase 公开只读数据服务
+牛股雷达 V6.0 - Supabase 公开只读数据服务
+
+公开端只展示 observation_pool 中：
+    fixed
+    official
 
 公开端只使用 anon / publishable key。
-禁止在公开端使用 service_role / secret key。
+禁止使用 service_role / secret key。
 
-数据缓存：
-- 云端行情：24小时
-- 云端候选股：24小时
-- 手动刷新时清除数据缓存
+缓存：
+    有效观察池：5分钟
+    行情数据：24小时
+    候选上榜数据：24小时
+
+数据安全：
+    不删除云端历史数据
+    不修改 Supabase 数据
+    有效观察池为空时，不回退读取全量数据
 """
 
 import os
@@ -25,8 +36,15 @@ CANDIDATE_COLUMNS = (
     "trade_date,code,name,uploaded_pct"
 )
 
-# 24小时缓存
-CACHE_SECONDS = 24 * 60 * 60
+ACTIVE_COLUMNS = "code,name,status"
+
+# 缓存时间
+ACTIVE_CACHE_SECONDS = 5 * 60
+DATA_CACHE_SECONDS = 5 * 60
+
+# Supabase 分批查询参数
+CODE_BATCH_SIZE = 50
+PAGE_SIZE = 1000
 
 
 def _setting(name, default=None):
@@ -45,15 +63,15 @@ def _setting(name, default=None):
 
 @st.cache_resource
 def get_supabase_client():
-    """创建 Supabase 连接。"""
+    """创建公开端 Supabase 连接。"""
 
     url = _setting("SUPABASE_URL")
     key = _setting("SUPABASE_ANON_KEY")
 
     if not url or not key:
         raise RuntimeError(
-            "缺少 Supabase 配置。请在 Streamlit Cloud 的 Secrets 中设置："
-            "SUPABASE_URL 和 SUPABASE_ANON_KEY。"
+            "缺少 Supabase 配置。请在 Streamlit Cloud Secrets "
+            "中设置 SUPABASE_URL 和 SUPABASE_ANON_KEY。"
         )
 
     if "service_role" in str(key).lower():
@@ -65,52 +83,160 @@ def get_supabase_client():
     return create_client(url, key)
 
 
-def _read_all(table_name, columns, page_size=1000):
-    """分批读取 Supabase 表中的全部记录。"""
+def _normalize_codes(values):
+    """统一股票代码格式。"""
+
+    result = []
+
+    for value in values:
+        if value is None:
+            continue
+
+        code = (
+            str(value)
+            .strip()
+            .replace(".0", "")
+            .zfill(6)
+        )
+
+        if code and code not in result:
+            result.append(code)
+
+    return result
+
+
+@st.cache_data(
+    ttl=ACTIVE_CACHE_SECONDS,
+    show_spinner=False
+)
+def load_active_codes():
+    """
+    读取当前有效观察池。
+
+    只允许 fixed 和 official。
+    不读取 backup / inactive。
+    """
 
     client = get_supabase_client()
 
-    rows = []
-    start = 0
-
-    while True:
-        response = (
-            client.table(table_name)
-            .select(columns)
-            .range(start, start + page_size - 1)
-            .execute()
-        )
-
-        batch = response.data or []
-        rows.extend(batch)
-
-        if len(batch) < page_size:
-            break
-
-        start += page_size
-
-    return rows
-
-
-@st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
-def load_quotes():
-    """读取行情数据，缓存24小时。"""
-
-    rows = _read_all(
-        "daily_quotes",
-        QUOTE_COLUMNS
+    response = (
+        client.table("observation_pool")
+        .select(ACTIVE_COLUMNS)
+        .in_("status", ["fixed", "official"])
+        .execute()
     )
+
+    rows = response.data or []
+
+    if not rows:
+        return []
 
     df = pd.DataFrame(rows)
 
-    if df.empty:
-        return pd.DataFrame(
-            columns=QUOTE_COLUMNS.split(",")
-        )
+    if df.empty or "code" not in df.columns:
+        return []
+
+    # 再做一次客户端状态保护
+    df = df[
+        df["status"].isin(["fixed", "official"])
+    ].copy()
 
     df["code"] = (
         df["code"]
         .astype(str)
+        .str.strip()
+        .str.replace(r"\.0$", "", regex=True)
+        .str.zfill(6)
+    )
+
+    df = df[
+        df["code"].str.fullmatch(r"\d{6}", na=False)
+    ]
+
+    return sorted(df["code"].drop_duplicates().tolist())
+
+
+def _read_for_codes(
+    table_name,
+    columns,
+    codes,
+    page_size=PAGE_SIZE,
+    code_batch_size=CODE_BATCH_SIZE
+):
+    """
+    按有效股票代码分批读取云端数据。
+
+    每批股票单独分页，避免：
+    1. 读取无效观察股数据；
+    2. Supabase 单次返回行数限制；
+    3. 空有效名单时意外读取全表。
+    """
+
+    if not codes:
+        return []
+
+    client = get_supabase_client()
+
+    codes = _normalize_codes(codes)
+
+    if not codes:
+        return []
+
+    rows = []
+
+    for code_start in range(
+        0,
+        len(codes),
+        code_batch_size
+    ):
+        code_batch = codes[
+            code_start:code_start + code_batch_size
+        ]
+
+        offset = 0
+
+        while True:
+            response = (
+                client.table(table_name)
+                .select(columns)
+                .in_("code", code_batch)
+                .order("code")
+                .order("trade_date")
+                .range(
+                    offset,
+                    offset + page_size - 1
+                )
+                .execute()
+            )
+
+            batch = response.data or []
+
+            rows.extend(batch)
+
+            if len(batch) < page_size:
+                break
+
+            offset += page_size
+
+    return rows
+
+
+def _empty_dataframe(columns):
+    return pd.DataFrame(
+        columns=columns.split(",")
+    )
+
+
+def _normalize_common(df):
+    """统一股票代码和交易日期。"""
+
+    if df.empty:
+        return df
+
+    df["code"] = (
+        df["code"]
+        .astype(str)
+        .str.strip()
         .str.replace(r"\.0$", "", regex=True)
         .str.zfill(6)
     )
@@ -119,6 +245,38 @@ def load_quotes():
         df["trade_date"],
         errors="coerce"
     ).dt.normalize()
+
+    df = df.dropna(
+        subset=["code", "trade_date"]
+    )
+
+    return df
+
+
+@st.cache_data(
+    ttl=DATA_CACHE_SECONDS,
+    show_spinner=False
+)
+def load_quotes():
+    """只读取有效观察股的全部云端行情历史。"""
+
+    active_codes = load_active_codes()
+
+    if not active_codes:
+        return _empty_dataframe(QUOTE_COLUMNS)
+
+    rows = _read_for_codes(
+        "daily_quotes",
+        QUOTE_COLUMNS,
+        active_codes
+    )
+
+    if not rows:
+        return _empty_dataframe(QUOTE_COLUMNS)
+
+    df = pd.DataFrame(rows)
+
+    df = _normalize_common(df)
 
     numeric_columns = [
         "open",
@@ -138,12 +296,15 @@ def load_quotes():
             errors="coerce"
         )
 
-    df = df.dropna(
-        subset=["code", "trade_date"]
-    )
+    # 双重过滤：防止云端返回其他状态股票
+    df = df[
+        df["code"].isin(active_codes)
+    ].copy()
 
     return (
-        df.sort_values(["code", "trade_date"])
+        df.sort_values(
+            ["code", "trade_date"]
+        )
         .drop_duplicates(
             subset=["code", "trade_date"],
             keep="last"
@@ -152,45 +313,45 @@ def load_quotes():
     )
 
 
-@st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
+@st.cache_data(
+    ttl=DATA_CACHE_SECONDS,
+    show_spinner=False
+)
 def load_candidates():
-    """读取候选股数据，缓存24小时。"""
+    """只读取有效观察股的历史上榜记录。"""
 
-    rows = _read_all(
+    active_codes = load_active_codes()
+
+    if not active_codes:
+        return _empty_dataframe(CANDIDATE_COLUMNS)
+
+    rows = _read_for_codes(
         "candidate_uploads",
-        CANDIDATE_COLUMNS
+        CANDIDATE_COLUMNS,
+        active_codes
     )
+
+    if not rows:
+        return _empty_dataframe(CANDIDATE_COLUMNS)
 
     df = pd.DataFrame(rows)
 
-    if df.empty:
-        return pd.DataFrame(
-            columns=CANDIDATE_COLUMNS.split(",")
-        )
-
-    df["code"] = (
-        df["code"]
-        .astype(str)
-        .str.replace(r"\.0$", "", regex=True)
-        .str.zfill(6)
-    )
-
-    df["trade_date"] = pd.to_datetime(
-        df["trade_date"],
-        errors="coerce"
-    ).dt.normalize()
+    df = _normalize_common(df)
 
     df["uploaded_pct"] = pd.to_numeric(
         df["uploaded_pct"],
         errors="coerce"
     )
 
-    df = df.dropna(
-        subset=["code", "trade_date"]
-    )
+    # 只保留有效观察股
+    df = df[
+        df["code"].isin(active_codes)
+    ].copy()
 
     # 严格只保留涨幅大于5%的记录
-    df = df[df["uploaded_pct"] > 5].copy()
+    df = df[
+        df["uploaded_pct"] > 5
+    ].copy()
 
     return (
         df.sort_values(
@@ -207,9 +368,10 @@ def load_candidates():
 
 def clear_public_cache():
     """
-    清除公开端数据缓存。
-    下一次调用 load_quotes / load_candidates 时重新读取云端。
+    清除公开端全部数据缓存。
+    下一次调用时重新读取 Supabase。
     """
 
+    load_active_codes.clear()
     load_quotes.clear()
     load_candidates.clear()
