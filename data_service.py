@@ -74,7 +74,9 @@ def get_supabase_client():
             "中设置 SUPABASE_URL 和 SUPABASE_ANON_KEY。"
         )
 
-    if "service_role" in str(key).lower():
+    key_lower = str(key).lower()
+
+    if "service_role" in key_lower or key_lower.startswith("sb_secret"):
         raise RuntimeError(
             "公开网站禁止使用 service_role / secret key，"
             "请改用 anon / publishable key。"
