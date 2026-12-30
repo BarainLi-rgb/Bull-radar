@@ -577,10 +577,27 @@ def create_stock_chart(df, title="股票走势"):
         xaxis_rangeslider_visible=False,
     )
 
+    # 隐藏非交易日（周末+节假日），让 K 线连续
+    try:
+        _dates = pd.to_datetime(x["trade_date"])
+        _min_date = _dates.min()
+        _max_date = _dates.max()
+        _all_days = pd.date_range(_min_date, _max_date, freq="D")
+        _trading_days = set(_dates.dt.normalize())
+        _non_trading = [
+            d.strftime("%Y-%m-%d")
+            for d in _all_days
+            if d.normalize() not in _trading_days
+        ]
+        _rangebreaks = [dict(values=_non_trading)] if _non_trading else []
+    except Exception:
+        _rangebreaks = []
+
     fig.update_xaxes(
         showgrid=True,
         gridcolor="#1d2a3b",
         zerolinecolor="#1d2a3b",
+        rangebreaks=_rangebreaks,
     )
 
     fig.update_yaxes(
