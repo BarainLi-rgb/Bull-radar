@@ -368,6 +368,86 @@ def load_candidates():
     )
 
 
+@st.cache_data(
+    ttl=DATA_CACHE_SECONDS,
+    show_spinner=False
+)
+def load_predictions():
+    """
+    只读云端强势股续强概率预测表 strong_stock_predictions。
+    表不存在或读取失败时返回空表，不影响公开端其他功能。
+    """
+    columns = [
+        "trade_date",
+        "code",
+        "name",
+        "uploaded_pct",
+        "prob",
+        "model_version",
+    ]
+    try:
+        client = get_supabase_client()
+        rows = []
+        batch = 1000
+        start = 0
+        while True:
+            response = (
+                client.table("strong_stock_predictions")
+                .select(",".join(columns))
+                .order("trade_date", desc=False)
+                .order("code", desc=False)
+                .range(start, start + batch - 1)
+                .execute()
+            )
+            chunk = response.data or []
+            if not chunk:
+                break
+            rows.extend(chunk)
+            if len(chunk) < batch:
+                break
+            start += batch
+    except Exception:
+        return _empty_dataframe(columns)
+    if not rows:
+        return _empty_dataframe(columns)
+
+    df = pd.DataFrame(rows)
+    for col in columns:
+        if col not in df.columns:
+            df[col] = None
+
+    df = df[columns]
+
+    if "trade_date" in df.columns:
+        df["trade_date"] = pd.to_datetime(
+            df["trade_date"],
+            errors="coerce"
+        ).dt.normalize()
+
+    if "code" in df.columns:
+        df["code"] = (
+            df["code"]
+            .astype(str)
+            .str.replace(".0", "", regex=False)
+            .str.zfill(6)
+        )
+
+    df["uploaded_pct"] = pd.to_numeric(
+        df["uploaded_pct"], errors="coerce"
+    )
+    df["prob"] = pd.to_numeric(
+        df["prob"], errors="coerce"
+    )
+
+    df = df.dropna(subset=["code", "trade_date"])
+
+    return (
+        df.sort_values(["trade_date", "prob"], ascending=[False, False])
+        .drop_duplicates(subset=["trade_date", "code"], keep="last")
+        .reset_index(drop=True)
+    )
+
+
 def clear_public_cache():
     """
     清除公开端全部数据缓存。
@@ -377,3 +457,4 @@ def clear_public_cache():
     load_active_codes.clear()
     load_quotes.clear()
     load_candidates.clear()
+    load_predictions.clear()

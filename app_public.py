@@ -18,6 +18,7 @@ from plotly.subplots import make_subplots
 from data_service import (
     load_quotes,
     load_candidates,
+    load_predictions,
     clear_public_cache,
 )
 
@@ -1022,6 +1023,8 @@ def load_public_data():
 
         candidates = load_candidates()
 
+        predictions = load_predictions()
+
     quotes = clean_market_data(quotes)
 
     candidates = clean_market_data(candidates)
@@ -1044,7 +1047,7 @@ def load_public_data():
         quotes,
     )
 
-    return quotes, candidates, candidate_details
+    return quotes, candidates, candidate_details, predictions
 
 
 # ============================================================
@@ -1112,6 +1115,7 @@ def page_market_overview(
     quotes,
     candidates,
     candidate_details,
+    predictions=None,
 ):
 
     st.markdown(
@@ -1229,7 +1233,39 @@ def page_market_overview(
                     "uploaded_pct",
                     "listing_close",
                 ]
-            ].rename(
+            ].copy()
+
+            display["code"] = display["code"].astype(str).str.zfill(6)
+
+            if predictions is not None and not predictions.empty:
+                _pred_latest = predictions[
+                    predictions["trade_date"].astype(str).str[:10]
+                    == str(latest_candidate_date)[:10]
+                ].copy()
+                if not _pred_latest.empty:
+                    _pred_latest["code"] = _pred_latest["code"].astype(str).str.zfill(6)
+                    _pred_latest = (
+                        _pred_latest[["code", "prob"]]
+                        .drop_duplicates("code", keep="last")
+                    )
+                    display = display.merge(
+                        _pred_latest,
+                        on="code",
+                        how="left",
+                    )
+                else:
+                    display["prob"] = None
+            else:
+                display["prob"] = None
+
+            display["续强概率%"] = display["prob"].apply(
+                lambda x: round(float(x) * 100, 2)
+                if pd.notna(x)
+                else "-"
+            )
+            display = display.drop(columns=["prob"])
+
+            display = display.rename(
                 columns={
                     "code": "股票代码",
                     "name": "股票名称",
@@ -1304,6 +1340,7 @@ def page_market_overview(
 def page_stock_radar(
     quotes,
     candidates,
+    predictions=None,
 ):
 
     st.markdown(
@@ -1318,6 +1355,13 @@ def page_stock_radar(
         st.info("目前没有历史候选名单。")
 
         return
+
+    pred_by_code = {}
+    if predictions is not None and not predictions.empty:
+        _p = predictions.copy()
+        _p["code"] = _p["code"].astype(str).str.zfill(6)
+        _p = _p.sort_values("trade_date").drop_duplicates("code", keep="last")
+        pred_by_code = dict(zip(_p["code"], _p["prob"]))
 
     period = st.radio(
         "统计范围",
@@ -1407,6 +1451,14 @@ def page_stock_radar(
                 float("nan"),
             )
 
+        _code_key = str(item["code"]).zfill(6)
+        _prob = pred_by_code.get(_code_key)
+        _prob_pct = (
+            round(float(_prob) * 100, 2)
+            if _prob is not None and pd.notna(_prob)
+            else "-"
+        )
+
         rows.append(
             {
                 "code": item["code"],
@@ -1422,6 +1474,7 @@ def page_stock_radar(
                 ),
                 "最近上榜日期": item["最近上榜日期"],
                 "技术观察分": score,
+                "续强概率%": _prob_pct,
                 "最新收盘价": latest_close,
                 "5日涨幅": ret5,
                 "5日量比": volume_ratio,
@@ -1439,7 +1492,10 @@ def page_stock_radar(
     )
 
     st.caption(
-        "技术观察分是透明规则指标，不是机器学习预测概率。"
+        "技术观察分是透明规则指标；"
+        "续强概率为逻辑回归模型基于历史上榜行为估算，"
+        "样本有限，仅供参考，不构成投资建议。"
+        "无预测记录显示为 —。"
     )
 
     st.dataframe(
@@ -2406,7 +2462,7 @@ def main():
 
     try:
 
-        quotes, candidates, candidate_details = (
+        quotes, candidates, candidate_details, predictions = (
             load_public_data()
         )
 
@@ -2448,6 +2504,7 @@ def main():
             quotes,
             candidates,
             candidate_details,
+            predictions,
         )
 
     elif page == "牛股雷达":
@@ -2455,6 +2512,7 @@ def main():
         page_stock_radar(
             quotes,
             candidates,
+            predictions,
         )
         
     elif page == "牛股生命周期":
