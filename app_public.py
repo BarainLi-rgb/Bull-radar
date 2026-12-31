@@ -11,6 +11,7 @@
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
+import time
 
 from plotly.subplots import make_subplots
 
@@ -448,16 +449,21 @@ def calculate_technical_score(df):
 # 6. 专业K线图
 # ============================================================
 
-def create_stock_chart(df, title="股票走势"):
+def create_stock_chart(df, title="股票走势", n_bars=None):
     """
     上方：日K线及均线
     下方：成交量及成交量MA5
+
+    n_bars: 显示最近 N 根 K 线；None 表示默认最多 160 根。
     """
 
     if df is None or df.empty:
         return None
 
-    x = df.tail(160).copy()
+    if n_bars is None:
+        x = df.tail(160).copy()
+    else:
+        x = df.tail(max(1, int(n_bars))).copy()
 
     fig = make_subplots(
         rows=2,
@@ -607,6 +613,363 @@ def create_stock_chart(df, title="股票走势"):
     )
 
     return fig
+
+
+def _build_kline_animation_html(df, title="股价走势", max_bars=160):
+    """生成自动循环播放的 K 线 + 成交量 HTML 字符串（Canvas 2D 逐帧绘制）。"""
+    if df is None or df.empty:
+        return None
+
+    x = df.tail(max_bars).copy().reset_index(drop=True)
+    if x.empty:
+        return None
+
+    def _safe_num_list(series):
+        return [None if pd.isna(v) else float(v) for v in series.tolist()]
+
+    dates = [str(d) for d in x["trade_date"].tolist()]
+    opens = _safe_num_list(x["open"])
+    highs = _safe_num_list(x["high"])
+    lows = _safe_num_list(x["low"])
+    closes = _safe_num_list(x["close"])
+    volumes = [0.0 if pd.isna(v) else float(v) for v in x["volume"].tolist()]
+
+    mas = []
+    for ma_col, color in [("MA5", "#f5c451"), ("MA10", "#4da3ff"), ("MA20", "#b58cff")]:
+        if ma_col in x.columns:
+            values = [None if pd.isna(v) else float(v) for v in x[ma_col].tolist()]
+            mas.append({"name": ma_col, "color": color, "values": values})
+
+    vol_ma5 = []
+    if "VOL_MA5" in x.columns:
+        vol_ma5 = [None if pd.isna(v) else float(v) for v in x["VOL_MA5"].tolist()]
+
+    import json
+    data_json = json.dumps({
+        "dates": dates,
+        "opens": opens,
+        "highs": highs,
+        "lows": lows,
+        "closes": closes,
+        "volumes": volumes,
+        "vol_ma5": vol_ma5,
+        "mas": mas,
+        "title": title,
+    })
+
+    html = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 0; background: #0b111b; font-family: sans-serif; }
+  #controls {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 60px 0 60px;
+  }
+  #controls span { color: #8294aa; font-size: 12px; margin-right: 4px; }
+  .spd-btn {
+    background: #1a2a40; color: #c5d2e2; border: 1px solid #2c4a6e;
+    padding: 3px 10px; border-radius: 4px; cursor: pointer;
+    font-size: 12px; transition: all 0.15s;
+  }
+  .spd-btn:hover { background: #26405e; color: #fff; }
+  .spd-btn.active { background: #258DE8; color: #fff; border-color: #258DE8; }
+  #chart { display: block; width: 100%; height: 560px; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <span>播放速度:</span>
+  <button class="spd-btn" data-speed="0.5">0.5x</button>
+  <button class="spd-btn" data-speed="1">1x</button>
+  <button class="spd-btn active" data-speed="2">2x</button>
+  <button class="spd-btn" data-speed="4">4x</button>
+  <button class="spd-btn" data-speed="8">8x</button>
+</div>
+<canvas id="chart"></canvas>
+<script>
+const D = __DATA__;
+const total = D.dates.length;
+
+const canvas = document.getElementById('chart');
+const ctx = canvas.getContext('2d');
+const DPR = window.devicePixelRatio || 1;
+
+const rect = canvas.getBoundingClientRect();
+const W = Math.max(600, Math.round(rect.width || 1200));
+const H = 560;
+
+canvas.width = W * DPR;
+canvas.height = H * DPR;
+canvas.style.width = W + 'px';
+canvas.style.height = H + 'px';
+ctx.scale(DPR, DPR);
+
+const pad = {l: 60, r: 20, t: 44, b: 32};
+const plotW = W - pad.l - pad.r;
+const plotH = H - pad.t - pad.b;
+const priceH = plotH * 0.72;
+const volH = plotH * 0.28 - 10;
+const priceTop = pad.t;
+const priceBot = pad.t + priceH;
+const volTop = priceBot + 10;
+const volBot = pad.t + plotH;
+
+function cleanNums(arr) {
+  return arr.filter(v => v != null);
+}
+
+const lows_clean = cleanNums(D.lows);
+const highs_clean = cleanNums(D.highs);
+const vols_clean = cleanNums(D.volumes);
+
+const priceMinRaw = lows_clean.length ? Math.min.apply(null, lows_clean) : 0;
+const priceMaxRaw = highs_clean.length ? Math.max.apply(null, highs_clean) : 1;
+const pricePad = (priceMaxRaw - priceMinRaw) * 0.05 || priceMaxRaw * 0.05 || 0.1;
+const priceMin = priceMinRaw - pricePad;
+const priceMax = priceMaxRaw + pricePad;
+
+const volMaxRaw = vols_clean.length ? Math.max.apply(null, vols_clean) : 1;
+const volMax = volMaxRaw > 0 ? volMaxRaw * 1.05 : 1;
+
+const barStep = plotW / total;
+const barW = Math.max(2, barStep * 0.65);
+
+function xAt(i) { return pad.l + i * barStep + barStep / 2; }
+function yPrice(p) { return priceBot - (p - priceMin) / (priceMax - priceMin) * priceH; }
+function yVol(v) { return volBot - (v / volMax) * volH; }
+
+const BASE_DURATION = 9000;
+let speedMultiplier = 2;  // 默认 2 倍速
+let TOTAL_DURATION = BASE_DURATION / speedMultiplier;
+const HOLD_START_MS = 1200;
+const HOLD_END_MS = 1500;
+
+// 速度按钮绑定
+document.querySelectorAll('.spd-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.spd-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    speedMultiplier = parseFloat(btn.dataset.speed);
+    const oldDuration = TOTAL_DURATION;
+    TOTAL_DURATION = BASE_DURATION / speedMultiplier;
+    // 保持当前进度比例不变，重新算 phaseStart
+    if (phase === 'playing') {
+      const ratio = progress / total;
+      phaseStart = performance.now() - ratio * TOTAL_DURATION;
+    }
+  });
+});
+let progress = 0;
+let phase = 'start';
+let phaseStart = 0;
+
+function draw() {
+  ctx.fillStyle = '#0b111b';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = '#eaf1fb';
+  ctx.font = 'bold 18px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(D.title, pad.l, 22);
+
+  drawLegend();
+
+  // 价格网格
+  ctx.strokeStyle = '#1d2a3b';
+  ctx.lineWidth = 0.5;
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#8294aa';
+  ctx.textBaseline = 'middle';
+  const priceTicks = 5;
+  for (let i = 0; i <= priceTicks; i++) {
+    const y = priceTop + (priceH / priceTicks) * i;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    const v = priceMax - (priceMax - priceMin) * (i / priceTicks);
+    ctx.fillText(v.toFixed(2), pad.l - 8, y);
+  }
+
+  // 成交量网格
+  const volTicks = 2;
+  for (let i = 0; i <= volTicks; i++) {
+    const y = volTop + (volH / volTicks) * i;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    const v = volMax - (volMax / volTicks) * i;
+    ctx.fillText(formatVol(v), pad.l - 8, y);
+  }
+
+  // X 轴标签
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#8294aa';
+  const labelStep = Math.max(1, Math.floor(total / 8));
+  for (let i = 0; i < total; i += labelStep) {
+    const lbl = String(D.dates[i]).slice(5, 10);
+    ctx.fillText(lbl, xAt(i), H - pad.b + 12);
+  }
+
+  const n = Math.min(total, Math.floor(progress) + 1);
+
+  // K 线
+  for (let i = 0; i < n; i++) {
+    const o = D.opens[i], h = D.highs[i], l = D.lows[i], c = D.closes[i];
+    if (o == null || c == null) continue;
+    const up = c >= o;
+    const color = up ? '#ef5350' : '#26a69a';
+    const cx = xAt(i);
+
+    if (h != null && l != null) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, yPrice(h));
+      ctx.lineTo(cx, yPrice(l));
+      ctx.stroke();
+    }
+
+    const top = yPrice(Math.max(o, c));
+    const bot = yPrice(Math.min(o, c));
+    const bodyH = Math.max(1, bot - top);
+    ctx.fillStyle = color;
+    ctx.fillRect(cx - barW / 2, top, barW, bodyH);
+  }
+
+  // 均线
+  for (const ma of D.mas) {
+    ctx.strokeStyle = ma.color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < n; i++) {
+      const v = ma.values[i];
+      if (v == null) continue;
+      const x = xAt(i), y = yPrice(v);
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // 成交量柱
+  for (let i = 0; i < n; i++) {
+    const v = D.volumes[i];
+    if (v == null || v === 0) continue;
+    const c = D.closes[i], o = D.opens[i];
+    const up = c != null && o != null && c >= o;
+    ctx.fillStyle = up ? 'rgba(239,83,80,0.85)' : 'rgba(38,166,154,0.85)';
+    const y = yVol(v);
+    ctx.fillRect(xAt(i) - barW / 2, y, barW, volBot - y);
+  }
+
+  // 成交量均线
+  if (D.vol_ma5 && D.vol_ma5.length > 0) {
+    ctx.strokeStyle = '#f5c451';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < n; i++) {
+      const v = D.vol_ma5[i];
+      if (v == null) continue;
+      const x = xAt(i), y = yVol(v);
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+}
+
+function drawLegend() {
+  const items = [
+    {label: '日K', color: '#ef5350', fill: true},
+    {label: 'MA5', color: '#f5c451'},
+    {label: 'MA10', color: '#4da3ff'},
+    {label: 'MA20', color: '#b58cff'},
+    {label: '成交量', color: '#26a69a', fill: true},
+    {label: '成交量MA5', color: '#f5c451'},
+  ];
+  ctx.font = '12px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let x = pad.l;
+  const y = 40;
+  for (const it of items) {
+    if (it.fill) {
+      ctx.fillStyle = it.color;
+      ctx.fillRect(x, y - 5, 12, 10);
+    } else {
+      ctx.strokeStyle = it.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + 12, y);
+      ctx.stroke();
+    }
+    x += 16;
+    ctx.fillStyle = '#c5d2e2';
+    ctx.fillText(it.label, x, y);
+    x += ctx.measureText(it.label).width + 16;
+  }
+}
+
+function formatVol(v) {
+  if (v >= 1e8) return (v / 1e8).toFixed(1) + '亿';
+  if (v >= 1e4) return (v / 1e4).toFixed(1) + '万';
+  return Math.round(v).toString();
+}
+
+function frame(ts) {
+  if (phase === 'start') {
+    progress = total;
+    draw();
+    if (!phaseStart) phaseStart = ts;
+    if (ts - phaseStart > HOLD_START_MS) {
+      phase = 'playing';
+      phaseStart = ts;
+      progress = 0;
+    }
+  } else if (phase === 'playing') {
+    const elapsed = ts - phaseStart;
+    progress = Math.min(total, (elapsed / TOTAL_DURATION) * total);
+    draw();
+    if (progress >= total) {
+      phase = 'end';
+      phaseStart = ts;
+    }
+  } else if (phase === 'end') {
+    progress = total;
+    draw();
+    if (ts - phaseStart > HOLD_END_MS) {
+      phase = 'playing';
+      phaseStart = ts;
+      progress = 0;
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>"""
+
+    return html.replace("__DATA__", data_json)
+
+
+def render_stock_chart_with_playback(df, title="股票走势", key_prefix="chart"):
+    """
+    股价 K线 + 成交量自动循环播放（Canvas 2D 逐帧绘制，流畅不闪）。
+    """
+    if df is None or df.empty:
+        return
+
+    html_str = _build_kline_animation_html(df, title)
+    if html_str is None:
+        return
+
+    import streamlit.components.v1 as _st_components
+    _st_components.html(html_str, height=620, scrolling=False)
 
 
 # ============================================================
@@ -1138,14 +1501,10 @@ def page_stock_radar(
         format_pct(latest["DD20"]),
     )
 
-    chart = create_stock_chart(
+    render_stock_chart_with_playback(
         stock,
         f"{selected_label} · 日K与成交量",
-    )
-
-    st.plotly_chart(
-        chart,
-        use_container_width=True,
+        key_prefix=f"radar_{selected_code}",
     )
 
 # ============================================================
@@ -1563,14 +1922,10 @@ def page_lifecycle(quotes, candidates):
 
     stock_indicators = calculate_indicators(stock)
 
-    chart = create_stock_chart(
+    render_stock_chart_with_playback(
         stock_indicators,
         f"{selected} · 生命周期观察",
-    )
-
-    st.plotly_chart(
-        chart,
-        use_container_width=True,
+        key_prefix=f"lifecycle_{selected}",
     )
 
     st.info(
@@ -1673,14 +2028,10 @@ def page_stock_detail(
     )
 
     # K线
-    chart = create_stock_chart(
+    render_stock_chart_with_playback(
         stock,
         f"{selected_label} · K线 / 均线 / 成交量",
-    )
-
-    st.plotly_chart(
-        chart,
-        use_container_width=True,
+        key_prefix=f"deep_{selected_label}",
     )
 
     # 趋势指标
@@ -1863,15 +2214,10 @@ def page_watchlist(quotes, candidate_details):
                 latest["trade_date"].strftime("%Y-%m-%d"),
             )
 
-            chart = create_stock_chart(
+            render_stock_chart_with_playback(
                 stock,
                 f"{name}（{code}）",
-            )
-
-            st.plotly_chart(
-                chart,
-                use_container_width=True,
-                key=f"watch_chart_{code}",
+                key_prefix=f"watch_{code}",
             )
 
             history = candidate_details[
